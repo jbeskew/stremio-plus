@@ -1,8 +1,8 @@
 # Stremio Plus: fixes the "dead" top pixel row of a maximized Stremio window on monitors whose scaling differs from the
 # main display (e.g. 100% next to a 150% screen). The shell is system-DPI-aware, so Windows rounds its hidden window frame
 # and leaves one row of resize border at the very top; dragging / double-clicking the title bar there does nothing.
-# Windows won't let another process move a maximized window, so this nudges the mouse pointer one pixel down whenever it
-# rests on that exact row over the maximized Stremio window.
+# Windows won't let another process move a maximized window, so a low-level mouse hook keeps the pointer from ever landing
+# on that exact row over the maximized Stremio window (it is moved one pixel down, onto the real title bar).
 # The same rounding leaves the leftmost pixel column showing a stray strip of the window border; a 1px click-through
 # strip (a copy of the neighbouring column) is laid over it while Stremio is on top.
 # Changes no Stremio window, file or setting. Exits when Stremio exits.
@@ -71,6 +71,33 @@ public class EF {
  public static void Pump() { MSG m; while (strip != IntPtr.Zero && PeekMessage(out m, IntPtr.Zero, 0, 0, 1)) DispatchMessage(ref m); }
  public static void Cleanup() { if (strip != IntPtr.Zero) { DestroyWindow(strip); strip = IntPtr.Zero; } }
  static int frame = 0;
+ // ---- low-level mouse hook: reacts to the very mouse event that reaches the dead row, so even a fast flick-and-click can't hit it
+ public delegate IntPtr HP(int n, IntPtr w, IntPtr l);
+ [DllImport("user32")] static extern IntPtr SetWindowsHookEx(int id, HP p, IntPtr mod, uint tid);
+ [DllImport("user32")] static extern IntPtr MonitorFromPoint(PT p, uint f);
+ [DllImport("user32")] static extern IntPtr CallNextHookEx(IntPtr hk, int n, IntPtr w, IntPtr l);
+ [DllImport("user32")] static extern int GetMessage(out MSG m, IntPtr h, uint a, uint b);
+ [DllImport("kernel32")] static extern IntPtr GetModuleHandle(string n);
+ static HP hookProc; static IntPtr hook = IntPtr.Zero; static volatile bool hookOn; static int hkL, hkR, hkT; static IntPtr hkWnd;
+ static IntPtr OnMouse(int n, IntPtr w, IntPtr l) {
+  if (n >= 0 && hookOn && (int)w == 0x0200) {                         // WM_MOUSEMOVE
+   int x = Marshal.ReadInt32(l, 0), y = Marshal.ReadInt32(l, 4);
+   // the reported position is the requested one, before Windows clamps it to the screen edge, so a push past the top edge shows up as y < top
+   if (y <= hkT && x >= hkL && x < hkR && (GetAsyncKeyState(1) & 0x8000) == 0 && (GetAsyncKeyState(2) & 0x8000) == 0) {
+    PT q; q.X = x; q.Y = y;
+    bool edge = (y == hkT) || MonitorFromPoint(q, 0) == IntPtr.Zero;   // y < top and no other monitor there: the pointer would be clamped onto the dead row
+    if (edge) { q.Y = hkT; if (GetAncestor(WindowFromPoint(q), 2) == hkWnd) { SetCursorPos(x, hkT + 1); return (IntPtr)1; } }
+   }
+  }
+  return CallNextHookEx(hook, n, w, l);
+ }
+ public static void StartHook() {
+  var t = new System.Threading.Thread(() => {
+   hookProc = OnMouse; hook = SetWindowsHookEx(14, hookProc, GetModuleHandle(null), 0);
+   MSG m; while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) { }
+  });
+  t.IsBackground = true; t.SetApartmentState(System.Threading.ApartmentState.STA); t.Start();
+ }
  [DllImport("shcore")] static extern int GetDpiForMonitor(IntPtr m, int t, out uint x, out uint y);
  static IntPtr hwnd; static bool active; static R work; static DateTime scanned = DateTime.MinValue;
  static IntPtr FindMain(uint pid) {
@@ -87,7 +114,10 @@ public class EF {
  }
  // one poll step; returns true while the fix is armed (caller polls fast), false when idle
  public static bool Tick(uint pid) {
-  if ((DateTime.UtcNow - scanned).TotalMilliseconds > 250) { scanned = DateTime.UtcNow; Scan(pid); }
+  if ((DateTime.UtcNow - scanned).TotalMilliseconds > 250) {
+   scanned = DateTime.UtcNow; Scan(pid);
+   hkWnd = hwnd; hkL = work.L; hkR = work.Ri; hkT = work.T; hookOn = active;
+  }
   if (!active) { HideStrip(); return false; }
   if ((frame++ & 3) == 0) UpdateStrip();
   PT p; if (!GetCursorPos(out p)) return true;
@@ -99,6 +129,7 @@ public class EF {
 }
 '@
 [void][EF]::SetProcessDpiAwarenessContext([IntPtr]-4)   # per-monitor v2: all coordinates are real pixels
+[EF]::StartHook()
 $n = 0
 while ($true) {
   if ($n++ % 100 -eq 0 -and -not (Get-Process -Id $ShellPid -ErrorAction SilentlyContinue)) { break }
